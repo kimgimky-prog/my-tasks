@@ -5,6 +5,7 @@
 //   inbox/   : 팀 Claude가 과제·보고를 올리는 곳 (팀 → 앱)
 //   outbox/  : 앱이 내 답과 '미완료'를 적는 곳 (앱 → 팀)
 //   answers/ : 팀 Claude가 '채팅에서 KY가 말한 답'을 올리는 곳 (팀 → 앱, 앱이 풀이 결과로 넣어요)
+//   skip/    : 매니저가 'KY가 일 있는 날'을 올리는 곳 (그날은 매일 운동 체크를 묻지 않아요)
 // 파일 모양은 우편함 저장소의 README.md에 적혀 있어요.
 //
 // GitHub에는 'API'라는 창구가 있어서, 열쇠(토큰)를 보여 주면 파일을 읽고 쓸 수 있어요.
@@ -85,6 +86,7 @@ const Mailbox = (() => {
 
   const listInbox = (cfg) => listDir(cfg, "inbox");
   const listAnswers = (cfg) => listDir(cfg, "answers");
+  const listSkip = (cfg) => listDir(cfg, "skip");
 
-  return { test, listInbox, listAnswers, readFile, writeFile };
+  return { test, listInbox, listAnswers, listSkip, readFile, writeFile };
 })();
