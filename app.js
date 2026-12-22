@@ -68,7 +68,12 @@ function teamKey(t) {
 //    { tasks:   {과제id: {id, date, team, title, origin, items:[문항...]}},
 //      reports: {보고id: {id, date, team, title, body, read}},
 //      inboxSeen: {우편함 파일 이름: 지문(sha)},   ← 이미 받은 파일인지 확인용
+//                 (answers/ 폴더 파일은 "answers/이름"으로 적어서 inbox 파일과 안 섞여요)
+//      teamAnswers: {답 파일 이름: {for, date, team, answeredAt, items:[{id, my, work, at}]}}
+//                 ← 팀이 올린 '채팅에서 말한 답'. 과제가 아직 안 왔으면 여기 기다렸다가 과제가 오면 넣어요.
 //      dirty:   {날짜: true} }                       ← 우편함에 아직 못 보낸 날짜
+//    문항 하나에는 KY 답 말고도 via("app" 앱에서 답함 / "chat" 채팅 답을 받음)와 chatAt(채팅 답 시각)이 붙을 수 있어요.
+//    예전 기록에는 이 칸들이 없는데, 없으면 '앱에서 답함'으로 봐서 예전 기록은 그대로예요.
 //    우편함 설정(저장소 이름, 열쇠)은 따로 SETTINGS_KEY 칸에 둬요. 백업 파일에는 열쇠를 넣지 않아요.
 // ---------------------------------------------------------------------
 const STORE_KEY = "my-tasks.v1";
@@ -83,6 +88,7 @@ function loadData() {
     tasks: saved?.tasks || {},
     reports: saved?.reports || {},
     inboxSeen: saved?.inboxSeen || {},
+    teamAnswers: saved?.teamAnswers || {},   // 새 칸: 예전 기록에 없으면 빈 칸으로 시작
     dirty: saved?.dirty || {},
     lastSync: saved?.lastSync || null,
   };
@@ -208,6 +214,67 @@ function blankItem() {
   return { my: "", work: "", done: false, doneAt: null, missed: false, late: false, correct: null, reveal: false };
 }
 
+// ---- 채팅에서 말한 답 받기 (answers/ 폴더) ----
+// KY가 문제를 앱 대신 팀 채팅에서 풀면, 팀 Claude가 answers/에 '답 입력' 파일을 올려요.
+// 파일 이름은 과제 파일과 똑같이 써요. 예) 과제 inbox/2026-12-22-civil-quiz.json → 답 answers/2026-12-22-civil-quiz.json
+// 앱은 그 답을 '내가 앱에서 낸 답'처럼 넣고(via="chat"), outbox 결과에도 똑같이 보내요.
+// 팀은 outbox에 직접 쓰지 않아요. outbox는 언제나 앱만 써요.
+function importAnswers(name, text) {
+  const o = JSON.parse(text);
+  if (!Array.isArray(o.items)) throw new Error("items 없음");
+  data.teamAnswers[name] = {
+    for: String(o.for || name),                 // 어느 과제 파일의 답인지 (안 적으면 같은 이름)
+    date: /^\d{4}-\d{2}-\d{2}$/.test(o.date) ? o.date : name.slice(0, 10),
+    team: teamKey(o.team),
+    answeredAt: o.answeredAt || null,           // KY가 채팅에서 답한 시각 (자정 안에 했는지 보는 데 써요)
+    items: o.items.map((x) => ({
+      id: String(x.id ?? ""),
+      my: String(x.myAnswer ?? x.my ?? "").trim(),
+      work: String(x.work ?? "").trim(),
+      at: x.answeredAt || null,
+    })),
+  };
+}
+
+// 답 파일이 가리키는 과제 찾기: ① 같은 이름의 우편함 과제 ② 없으면 같은 날·같은 팀 과제가 딱 하나일 때 그것
+function answerTarget(slip) {
+  const exact = data.tasks["in:" + slip.for];
+  if (exact) return exact;
+  const same = tasksOn(slip.date).filter((t) => t.team === slip.team);
+  return same.length === 1 ? same[0] : null;
+}
+
+// 받아 둔 채팅 답을 과제에 넣어요. 바뀐 게 있으면 true.
+// 규칙: 같은 문항을 앱에서 이미 풀었으면(via가 "chat"이 아닌 완료) 앱 답이 이겨요. 채팅 답은 건드리지 않아요.
+//       KY가 '고치기'를 눌러 고치는 중인 문항도 건드리지 않아요.
+function applyTeamAnswers() {
+  let changed = false;
+  for (const slip of Object.values(data.teamAnswers)) {
+    const task = answerTarget(slip);
+    if (!task) continue;                          // 과제가 아직 안 왔으면 다음 확인 때 다시 시도
+    for (const a of slip.items) {
+      const it = task.items.find((x) => x.id === a.id);
+      if (!it || !a.my || it.editing) continue;
+      if (it.done && it.via !== "chat") continue; // 앱에서 푼 답이 우선
+      const at = a.at || slip.answeredAt || null;
+      if (it.via === "chat" && it.my === a.my && it.work === a.work && it.chatAt === at) continue; // 이미 넣은 그대로
+      const atDate = at && !isNaN(new Date(at)) ? ymd(new Date(at)) : null;
+      it.my = a.my;
+      it.work = a.work;
+      it.done = true;
+      it.via = "chat";
+      it.chatAt = at;
+      it.doneAt = atDate ? new Date(at).toISOString() : (it.doneAt || new Date().toISOString());
+      // 채팅에서 답한 시각이 있으면 그 날짜로 '완료/늦게 완료'를 정해요 (앱을 늦게 열어도 제때 한 건 제때로)
+      it.late = atDate ? atDate > task.date : (task.date < today() || it.missed);
+      if (it.kind === "quiz") it.correct = judge(it);
+      data.dirty[task.date] = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 // 앱 → 팀: 그날의 결과를 outbox/날짜.json 으로 만들어요 (팀 Claude가 읽는 파일)
 function outboxJson(date) {
   const summary = {};
@@ -224,6 +291,7 @@ function outboxJson(date) {
         team: task.team, teamName: tn, title: task.title, source: task.id.startsWith("in:") ? task.id.slice(3) : "붙여넣기",
         itemId: it.id, question: it.q.slice(0, 300), status: st,
         myAnswer: it.my, work: it.work, correctAnswer: it.answer || null, correct: it.correct, doneAt: it.doneAt,
+        answeredIn: it.done ? (it.via === "chat" ? "chat" : "app") : null,   // 답을 어디서 냈는지 (채팅 답이면 "chat")
       });
     }
   }
@@ -248,6 +316,18 @@ async function sync(manual = false) {
       catch { console.warn("우편함 파일 모양이 달라서 건너뜀:", f.name); }
       data.inboxSeen[f.name] = f.sha;
     }
+    // (1-1) 팀 → 앱 : 채팅에서 말한 답(answers/). 새 파일이나 고쳐진 파일만 받아요.
+    let gotAns = 0;
+    for (const f of await Mailbox.listAnswers(cfg)) {
+      const key = "answers/" + f.name;
+      if (data.inboxSeen[key] === f.sha) continue;
+      const file = await Mailbox.readFile(cfg, key);
+      if (!file) continue;
+      try { importAnswers(f.name, file.text); gotAns++; }
+      catch { console.warn("답 파일 모양이 달라서 건너뜀:", f.name); }
+      data.inboxSeen[key] = f.sha;
+    }
+    if (applyTeamAnswers()) got += gotAns || 0;
     // (2) 앱 → 팀 : 바뀐 날짜의 결과를 보내요
     finalizePastDays();
     for (const date of Object.keys(data.dirty)) {
@@ -257,7 +337,7 @@ async function sync(manual = false) {
     data.lastSync = new Date().toISOString();
     saveData();
     render();
-    if (got) toast(`새 과제·보고 ${got}개를 받았어요.`);
+    if (got) toast(`새 과제·보고·채팅 답 ${got}개를 받았어요.`);
     else if (manual) toast("우편함 확인 완료");
   } catch (e) {
     saveData();
@@ -417,7 +497,8 @@ function isOX(it) {
 
 function itemHtml(task, it) {
   const st = status(it);
-  const head = `<div class="itemhead"><span class="chip ${STATUS_CLASS[st]}">${st}</span>${task.items.length > 1 ? `<span class="qno">${esc(it.id)}번</span>` : ""}</div>`;
+  const via = it.done && it.via === "chat" ? `<span class="chip via">채팅에서 푼 답</span>` : "";
+  const head = `<div class="itemhead"><span class="chip ${STATUS_CLASS[st]}">${st}</span>${via}${task.items.length > 1 ? `<span class="qno">${esc(it.id)}번</span>` : ""}</div>`;
   const q = `<p class="q">${esc(it.q)}</p>${it.choices.length ? `<ol class="choices">${it.choices.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>` : ""}`;
   const key = `data-item="${esc(it.id)}"`;
 
@@ -550,6 +631,7 @@ document.addEventListener("click", async (ev) => {
     if (w) it.work = w.value.trim();
     if (!it.my) { toast("답을 적어 주세요."); return; }
     it.done = true; it.editing = false;
+    it.via = "app";   // 앱에서 직접 낸 답 → 이후 채팅 답 파일이 와도 덮어쓰지 않아요
     it.doneAt ||= new Date().toISOString();
     it.late = task.date < today() || it.missed;   // 자정이 지난 뒤에 했으면 '늦게 완료'
     if (it.kind === "quiz") it.correct = judge(it);
@@ -561,6 +643,7 @@ document.addEventListener("click", async (ev) => {
     it.my = b.dataset.v;
     if (w) it.work = w.value.trim();
     it.done = true; it.editing = false;
+    it.via = "app";
     it.doneAt ||= new Date().toISOString();
     it.late = task.date < today() || it.missed;
     saveData(); markDirty(task.date); render();
