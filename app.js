@@ -50,6 +50,7 @@ const TEAMS = {
   brief: { name: "일정·브리핑팀", label: "아침 브리핑" },
   civil: { name: "공무원학습팀", label: "산업기사 문제" },
   philo: { name: "철학·서적팀", label: "습관 임무" },
+  daily: { name: "매일 체크", label: "오늘 운동" },      // 팀이 올리지 않고 앱이 매일 스스로 만드는 질문
   etc:   { name: "기타", label: "기타 과제" },
 };
 // 팀 이름이 한글로 와도 알아듣게 바꿔요
@@ -71,7 +72,9 @@ function teamKey(t) {
 //                 (answers/ 폴더 파일은 "answers/이름"으로 적어서 inbox 파일과 안 섞여요)
 //      teamAnswers: {답 파일 이름: {for, date, team, answeredAt, items:[{id, my, work, at}]}}
 //                 ← 팀이 올린 '채팅에서 말한 답'. 과제가 아직 안 왔으면 여기 기다렸다가 과제가 오면 넣어요.
-//      dirty:   {날짜: true} }                       ← 우편함에 아직 못 보낸 날짜
+//      dirty:   {날짜: true},                        ← 우편함에 아직 못 보낸 날짜
+//      daily:   {exercise: true/false, since: 날짜},  ← 매일 운동 체크 켜짐 여부, 처음 켠 날
+//      skipDays: {날짜: {exercise: true, reason}} }  ← 매니저가 알려 준 '일 있는 날'(운동 안 물음)
 //    문항 하나에는 KY 답 말고도 via("app" 앱에서 답함 / "chat" 채팅 답을 받음)와 chatAt(채팅 답 시각)이 붙을 수 있어요.
 //    예전 기록에는 이 칸들이 없는데, 없으면 '앱에서 답함'으로 봐서 예전 기록은 그대로예요.
 //    우편함 설정(저장소 이름, 열쇠)은 따로 SETTINGS_KEY 칸에 둬요. 백업 파일에는 열쇠를 넣지 않아요.
@@ -89,6 +92,8 @@ function loadData() {
     reports: saved?.reports || {},
     inboxSeen: saved?.inboxSeen || {},
     teamAnswers: saved?.teamAnswers || {},   // 새 칸: 예전 기록에 없으면 빈 칸으로 시작
+    daily: saved?.daily || { exercise: true, since: today() },   // 새 칸: 처음엔 운동 체크 켜짐
+    skipDays: saved?.skipDays || {},          // 새 칸
     dirty: saved?.dirty || {},
     lastSync: saved?.lastSync || null,
   };
@@ -275,6 +280,50 @@ function applyTeamAnswers() {
   return changed;
 }
 
+// ---- 매일 운동 체크 ----
+// 팀이 올리는 과제가 아니라 앱이 날마다 스스로 만드는 O/X 질문이에요. (운동 기록 자체는 Life 앱에 있고, 여기는 했는지만)
+// 과제 id는 "daily:exercise:날짜" 라서 날마다 하나뿐이고, 다른 과제처럼 자정이 지나면 '미완료'로 확정돼요.
+// 매니저가 '일 있는 날'을 우편함 skip/날짜.json 으로 알려 주면 그날은 묻지 않고 미완료로도 세지 않아요.
+const EXERCISE_Q = "오늘 운동 완료했나요? (O/X)";
+const dailyId = (date) => "daily:exercise:" + date;
+const isDaily = (task) => task.id.startsWith("daily:");
+
+// 오늘(과 앱을 못 연 최근 며칠)의 운동 질문을 만들고, 쉬는 날로 바뀐 날의 질문은 치워요. 바뀌면 true.
+function ensureDaily() {
+  let changed = false;
+  const t = today();
+  // (1) 쉬는 날(skip)인데 질문이 있으면: 아직 답 안 했으면 지워요. 이미 답했으면(그래도 운동함) 남겨요.
+  for (const [date, sk] of Object.entries(data.skipDays)) {
+    const task = data.tasks[dailyId(date)];
+    if (sk.exercise && task && !task.items.some((i) => i.done)) {
+      delete data.tasks[task.id]; data.dirty[date] = true; changed = true;
+    }
+  }
+  if (!data.daily.exercise) return changed;
+  // (2) 앱을 며칠 못 열었으면 그 날들도 만들어서 '미완료'로 남겨요 (최대 7일, 기능 켠 날 이전은 안 만듦)
+  for (let back = 6; back >= 0; back--) {
+    const date = shiftDate(t, -back);
+    if (date < (data.daily.since || t)) continue;
+    if (data.tasks[dailyId(date)] || data.skipDays[date]?.exercise) continue;
+    const id = dailyId(date);
+    data.tasks[id] = {
+      id, date, team: "daily", title: "오늘 운동", origin: "매일 체크",
+      items: [{ ...blankItem(), id: "exercise", q: EXERCISE_Q, choices: [], answer: "", explain: "", kind: "habit", oxText: ["O 했어요", "X 못 했어요"] }],
+    };
+    data.dirty[date] = true; changed = true;
+  }
+  if (changed) { finalizePastDays(); saveData(); }
+  return changed;
+}
+
+// 우편함 skip/ 파일 하나 → 쉬는 날 기록. 예) {"date":"2026-12-24","skip":["exercise"],"reason":"알바"}
+function importSkip(name, text) {
+  const o = JSON.parse(text);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(o.date) ? o.date : name.slice(0, 10);
+  const list = Array.isArray(o.skip) ? o.skip : ["exercise"];   // 안 적으면 운동으로 봐요
+  data.skipDays[date] = { exercise: list.includes("exercise"), reason: String(o.reason || "") };
+}
+
 // 앱 → 팀: 그날의 결과를 outbox/날짜.json 으로 만들어요 (팀 Claude가 읽는 파일)
 function outboxJson(date) {
   const summary = {};
@@ -288,14 +337,16 @@ function outboxJson(date) {
       if (it.done) summary[tn].done++;
       if (st === "미완료") summary[tn].missed++;
       items.push({
-        team: task.team, teamName: tn, title: task.title, source: task.id.startsWith("in:") ? task.id.slice(3) : "붙여넣기",
+        team: task.team, teamName: tn, title: task.title, source: task.id.startsWith("in:") ? task.id.slice(3) : isDaily(task) ? "매일 체크" : "붙여넣기",
         itemId: it.id, question: it.q.slice(0, 300), status: st,
         myAnswer: it.my, work: it.work, correctAnswer: it.answer || null, correct: it.correct, doneAt: it.doneAt,
         answeredIn: it.done ? (it.via === "chat" ? "chat" : "app") : null,   // 답을 어디서 냈는지 (채팅 답이면 "chat")
       });
     }
   }
-  return JSON.stringify({ date, app: "나의 과제", updatedAt: new Date().toISOString(), finalized: date < today(), summary, items }, null, 2);
+  // 쉬는 날이면 팀이 알 수 있게 적어 둬요 (예: "skipped": ["exercise"])
+  const skipped = data.skipDays[date]?.exercise ? ["exercise"] : [];
+  return JSON.stringify({ date, app: "나의 과제", updatedAt: new Date().toISOString(), finalized: date < today(), summary, items, skipped }, null, 2);
 }
 
 let syncing = false, syncTimer = null;
@@ -328,6 +379,17 @@ async function sync(manual = false) {
       data.inboxSeen[key] = f.sha;
     }
     if (applyTeamAnswers()) got += gotAns || 0;
+    // (1-2) 매니저 → 앱 : 운동을 묻지 않을 '일 있는 날'(skip/)
+    for (const f of await Mailbox.listSkip(cfg)) {
+      const key = "skip/" + f.name;
+      if (data.inboxSeen[key] === f.sha) continue;
+      const file = await Mailbox.readFile(cfg, key);
+      if (!file) continue;
+      try { importSkip(f.name, file.text); }
+      catch { console.warn("쉬는 날 파일 모양이 달라서 건너뜀:", f.name); }
+      data.inboxSeen[key] = f.sha;
+    }
+    ensureDaily();
     // (2) 앱 → 팀 : 바뀐 날짜의 결과를 보내요
     finalizePastDays();
     for (const date of Object.keys(data.dirty)) {
@@ -483,9 +545,9 @@ function renderTasks() {
           <h2>${esc(task.title)}</h2>
           <span class="foldline"><span class="fold-arrow">${folded ? "▸" : "▾"}</span> ${doneN}/${task.items.length} 완료 · ${folded ? "펼치기" : "접기"}</span>
         </button>
-        <button class="link small" data-act="delTask">지우기</button>
+        ${isDaily(task) ? "" : `<button class="link small" data-act="delTask">지우기</button>`}
       </div>
-      ${folded ? "" : task.items.map((it) => itemHtml(task, it)).join("") + `<p class="origin">${esc(task.origin)}에서 받음</p>`}
+      ${folded ? "" : task.items.map((it) => itemHtml(task, it)).join("") + `<p class="origin">${isDaily(task) ? "앱이 매일 묻는 질문 · ⚙에서 끌 수 있어요" : `${esc(task.origin)}에서 받음`}</p>`}
     </section>`;
   }).join("");
 }
@@ -526,7 +588,7 @@ function itemHtml(task, it) {
        <button class="btn primary" data-act="submit">답 제출</button>`
     : isOX(it)
     // 'O/X' 로 묻는 습관 질문: 버튼 한 번으로 답해요. 메모는 쓰고 싶을 때만.
-    ? `<div class="ox"><button class="btn oxbtn o" data-act="ox" data-v="O">O 지켰어요</button><button class="btn oxbtn x" data-act="ox" data-v="X">X 못 했어요</button></div>
+    ? `<div class="ox"><button class="btn oxbtn o" data-act="ox" data-v="O">${esc(it.oxText?.[0] || "O 지켰어요")}</button><button class="btn oxbtn x" data-act="ox" data-v="X">${esc(it.oxText?.[1] || "X 못 했어요")}</button></div>
        <label class="label">메모 (선택)<textarea class="in" data-field="work" rows="2" placeholder="어땠는지 한 줄">${esc(it.work)}</textarea></label>`
     : `<label class="label">답변·기록<textarea class="in" data-field="my" rows="3" placeholder="오늘 한 것, 느낀 점">${esc(it.my)}</textarea></label>
        <button class="btn primary" data-act="submit">완료</button>`;
@@ -551,7 +613,7 @@ function openPaste(prefill = "") {
     <h2>과제 붙여넣기</h2>
     <p class="muted">카톡이나 문서에서 복사한 글을 그대로 붙여넣으세요. 카톡 메시지를 꾹 눌러 ‘공유’ → ‘나의 과제’를 골라도 여기로 와요.</p>
     <div class="seg" id="pasteTeam">
-      ${Object.entries(TEAMS).filter(([k]) => k !== "brief").map(([k, v]) => `<button class="${k === guess ? "on" : ""}" data-team="${k}">${v.label}</button>`).join("")}
+      ${Object.entries(TEAMS).filter(([k]) => k !== "brief" && k !== "daily").map(([k, v]) => `<button class="${k === guess ? "on" : ""}" data-team="${k}">${v.label}</button>`).join("")}
     </div>
     <textarea class="in" id="pasteText" rows="8" placeholder="여기에 붙여넣기">${esc(prefill)}</textarea>
     <label class="label">날짜 <input class="in" type="date" id="pasteDate" value="${viewDate}" max="${today()}"></label>
@@ -577,6 +639,9 @@ function openSettings() {
     <label class="label">열쇠(토큰) <input class="in" id="cfgToken" type="password" value="${esc(cfg.token)}" placeholder="github_pat_로 시작" autocapitalize="off" autocomplete="off"></label>
     <div class="row"><button class="btn primary" data-act="cfgSave">${has ? "다시 연결" : "연결하기"}</button>${has ? `<button class="btn" data-act="cfgClear">연결 끊기</button>` : ""}</div>
     <p class="muted small">열쇠 만드는 곳: GitHub → Settings → Developer settings → Fine-grained tokens. 저장소는 my-tasks-data만, 권한은 Contents ‘Read and write’만 주세요.</p>
+    <h3>매일 운동 체크</h3>
+    <p class="muted">매일 ‘오늘 운동 완료했나요?’를 O/X로 물어요. 매니저에게 일 있는 날을 말하면 그날은 묻지 않아요.</p>
+    <div class="row"><button class="btn" data-act="dailyToggle">${data.daily.exercise ? "켜짐 ✓ · 끄기" : "꺼짐 · 켜기"}</button></div>
     <h3>알림</h3>
     <p class="muted">새 과제·보고·브리핑이 오면 폰으로 알려 주고, 밤 22:30에 안 한 과제가 남아 있으면 한 번 더 알려 줘요.</p>
     ${pushSectionHtml()}
@@ -656,6 +721,15 @@ document.addEventListener("click", async (ev) => {
     it.editing = true; it.done = false; render();
   } else if ((act === "markRight" || act === "markWrong") && it) {
     it.correct = act === "markRight"; saveData(); markDirty(task.date); render();
+  } else if (act === "dailyToggle") {
+    // 끄면 오늘 아직 답 안 한 질문만 치우고, 지난 기록은 그대로 둬요
+    data.daily.exercise = !data.daily.exercise;
+    if (data.daily.exercise) data.daily.since = today();
+    else {
+      const tk = data.tasks[dailyId(today())];
+      if (tk && !tk.items.some((i) => i.done)) { delete data.tasks[tk.id]; data.dirty[today()] = true; }
+    }
+    ensureDaily(); saveData(); syncSoon(); openSettings(); render();
   } else if (act === "delTask" && task) {
     if (!confirm(`‘${task.title}’ 과제를 지울까요? 쓴 답도 함께 지워져요.`)) return;
     delete data.tasks[task.id]; markDirty(task.date); render();
@@ -809,6 +883,7 @@ function pushSectionHtml() {
 // ---------------------------------------------------------------------
 loadData();
 finalizePastDays();
+ensureDaily();
 render();
 
 // 카톡에서 '공유'로 들어왔으면 붙여넣기 창을 바로 열어요 (manifest의 share_target)
@@ -826,7 +901,7 @@ setInterval(() => {
   if (t !== lastDay) {
     if (viewDate === lastDay) viewDate = t;
     lastDay = t;
-    if (finalizePastDays()) syncSoon();
+    if (finalizePastDays() | ensureDaily()) syncSoon();   // | : 둘 다 꼭 실행
     render();
   }
 }, 60 * 1000);
