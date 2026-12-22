@@ -4,6 +4,7 @@
 // 우편함 = KY 계정의 비공개 저장소 (기본: kimgimky-prog/my-tasks-data)
 //   inbox/   : 팀 Claude가 과제·보고를 올리는 곳 (팀 → 앱)
 //   outbox/  : 앱이 내 답과 '미완료'를 적는 곳 (앱 → 팀)
+//   answers/ : 팀 Claude가 '채팅에서 KY가 말한 답'을 올리는 곳 (팀 → 앱, 앱이 풀이 결과로 넣어요)
 // 파일 모양은 우편함 저장소의 README.md에 적혀 있어요.
 //
 // GitHub에는 'API'라는 창구가 있어서, 열쇠(토큰)를 보여 주면 파일을 읽고 쓸 수 있어요.
@@ -50,9 +51,9 @@ const Mailbox = (() => {
     return true;
   }
 
-  // inbox 폴더의 파일 목록 → [{name, sha}]
-  async function listInbox(cfg) {
-    const list = await call(cfg, "inbox");
+  // 폴더 하나의 .json 파일 목록 → [{name, sha}]  (폴더가 아직 없으면 빈 목록)
+  async function listDir(cfg, dir) {
+    const list = await call(cfg, dir);
     if (!Array.isArray(list)) return [];
     return list.filter((f) => f.type === "file" && f.name.endsWith(".json")).map((f) => ({ name: f.name, sha: f.sha }));
   }
@@ -82,5 +83,8 @@ const Mailbox = (() => {
     }
   }
 
-  return { test, listInbox, readFile, writeFile };
+  const listInbox = (cfg) => listDir(cfg, "inbox");
+  const listAnswers = (cfg) => listDir(cfg, "answers");
+
+  return { test, listInbox, listAnswers, readFile, writeFile };
 })();

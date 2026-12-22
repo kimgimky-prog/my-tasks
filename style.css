@@ -133,3 +133,5 @@ textarea.in{resize:vertical}
 
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:84px;background:var(--ink);color:var(--bg);padding:9px 16px;border-radius:10px;font-size:14px;z-index:20;max-width:90vw;text-align:center}
 #tasks{display:flex;flex-direction:column;gap:12px}
+/* 채팅에서 푼 답 표시 (팀이 answers/로 올린 답) */
+.chip.via{background:var(--sunken);color:var(--muted);font-weight:500}
