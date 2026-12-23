@@ -76,7 +76,9 @@ function teamKey(t) {
 //      daily:   {exercise: true/false, since: 날짜},  ← 매일 운동 체크 켜짐 여부, 처음 켠 날
 //      skipDays: {날짜: {exercise: true, reason}},   ← 매니저가 알려 준 '일 있는 날'(운동 안 물음)
 //      progress: {"날짜|팀": {date, team, updatedAt, items:[{id, name, done, rest, today, next}]}} }
-//                 ← 팀이 우편함 progress/에 올린 '진척 줄'(오늘 공부를 했는지). 보여 주기만 하고 과제 수에는 안 세요.
+//                 ← 팀이 우편함 progress/에 올린 '진척 줄'(오늘 공부를 했는지). 과제 수에는 안 세요.
+//      studyLog: {"날짜|팀|항목id": {result:"O"|"X", upto, name, range, at}}
+//                 ← KY가 '오늘 공부' 칸에서 누른 O/X. O=오늘 범위 전부, X=어디까지 했는지(upto). outbox의 study 칸으로 팀에 가요.
 //    문항 하나에는 KY 답 말고도 via("app" 앱에서 답함 / "chat" 채팅 답을 받음)와 chatAt(채팅 답 시각)이 붙을 수 있어요.
 //    예전 기록에는 이 칸들이 없는데, 없으면 '앱에서 답함'으로 봐서 예전 기록은 그대로예요.
 //    우편함 설정(저장소 이름, 열쇠)은 따로 SETTINGS_KEY 칸에 둬요. 백업 파일에는 열쇠를 넣지 않아요.
@@ -97,6 +99,7 @@ function loadData() {
     daily: saved?.daily || { exercise: true, since: today() },   // 새 칸: 처음엔 운동 체크 켜짐
     skipDays: saved?.skipDays || {},          // 새 칸
     progress: saved?.progress || {},          // 새 칸: 팀이 알려 준 진척 줄 (오늘 했는지)
+    studyLog: saved?.studyLog || {},          // 새 칸: KY가 누른 공부 O/X
     dirty: saved?.dirty || {},
     lastSync: saved?.lastSync || null,
   };
@@ -362,7 +365,13 @@ function progressOn(date) {
   for (const team of teams) {
     const exact = data.progress[date + "|" + team];
     if (exact) { out.push({ ...exact, guessed: false }); continue; }
-    if (date !== today()) continue;
+    if (date !== today()) {
+      // 지난날인데 팀 파일이 없으면: KY가 그날 O/X를 눌렀던 항목만 그때 적어 둔 이름·범위로 보여 줘요
+      const logs = Object.entries(data.studyLog).filter(([k]) => k.startsWith(date + "|" + team + "|"));
+      if (logs.length) out.push({ date, team, updatedAt: null, guessed: true,
+        items: logs.map(([k, v]) => ({ id: k.split("|")[2], name: v.name, done: false, rest: false, today: v.range || "", next: "" })) });
+      continue;
+    }
     const prev = Object.values(data.progress).filter((p) => p.team === team && p.date < date).sort((a, b) => a.date.localeCompare(b.date)).pop();
     if (!prev || prev.date < shiftDate(date, -7)) continue;   // 일주일 넘게 소식이 없으면(쉬는 중) 안 보여 줘요
     out.push({
@@ -395,7 +404,12 @@ function outboxJson(date) {
   }
   // 쉬는 날이면 팀이 알 수 있게 적어 둬요 (예: "skipped": ["exercise"])
   const skipped = data.skipDays[date]?.exercise ? ["exercise"] : [];
-  return JSON.stringify({ date, app: "나의 과제", updatedAt: new Date().toISOString(), finalized: date < today(), summary, items, skipped }, null, 2);
+  // KY가 '오늘 공부' 칸에서 누른 O/X (팀이 읽고 다음 범위를 정해요). 우편함 README 1-4절 참고.
+  const study = Object.entries(data.studyLog).filter(([k]) => k.startsWith(date + "|")).map(([k, v]) => {
+    const [, team, itemId] = k.split("|");
+    return { team, itemId, name: v.name, range: v.range || null, result: v.result, upto: v.result === "X" ? v.upto : null, at: v.at };
+  });
+  return JSON.stringify({ date, app: "나의 과제", updatedAt: new Date().toISOString(), finalized: date < today(), summary, items, skipped, study }, null, 2);
 }
 
 let syncing = false, syncTimer = null;
@@ -574,26 +588,54 @@ function simpleMarkdown(text) {
   }).join("");
 }
 
-// 오늘 공부 진척: 팀이 알려 준 항목마다 ✓(오늘 함) / ○(아직) / 쉼 을 한 줄씩 보여 줘요.
+// 오늘 공부 진척: 항목마다 ✓(오늘 완료) / ◐(어디까지 함) / 빈 동그라미(아직) / 쉼 을 한 줄씩 보여 줘요.
+// 아직 안 한 항목에는 O/X 버튼이 있어요. O = 오늘 범위 전부 완료, X = 어디까지 했는지 적기(예: 075쪽, Day 25).
+// KY가 누른 값은 팀 파일보다 먼저 보여요(팀이 아직 갱신 안 했어도 바로 ✓). 팀은 outbox의 study 칸을 읽어요.
+let studyInputKey = null;   // X를 눌러 '어디까지' 칸을 펼친 항목
 function renderProgress() {
   const groups = progressOn(viewDate);
+  const typed = $("studyUpto")?.value || "";   // 우편함 확인으로 화면을 다시 그려도 쓰던 글자는 남게
   $("progressBox").hidden = !groups.length;
   if (!groups.length) return;
   $("progressTitle").textContent = viewDate === today() ? "오늘 공부" : "이날 공부";
   const fmtTime = (s) => s && !isNaN(new Date(s)) ? new Date(s).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" }) : "";
   $("progress").innerHTML = groups.map((g) => {
-    const when = g.guessed ? "오늘 기록 아직 없음" : (fmtTime(g.updatedAt) ? `${fmtTime(g.updatedAt)} 갱신` : "");
+    const when = g.guessed ? (viewDate === today() ? "오늘 기록 아직 없음" : "") : (fmtTime(g.updatedAt) ? `${fmtTime(g.updatedAt)} 갱신` : "");
     const rows = g.items.map((x) => {
-      const st = x.rest ? "rest" : x.done ? "ok" : "todo";
-      const mark = x.rest ? "쉼" : x.done ? "✓" : "";   // 아직이면 빈 동그라미
-      const word = x.rest ? "쉬는 날" : x.done ? "오늘 완료" : g.guessed ? "기록 없음" : "아직";
-      const range = [x.today && (x.done ? `한 곳 ${x.today}` : `오늘 ${x.today}`), x.next && `내일 ${x.next}`].filter(Boolean).join(" · ");
-      return `<div class="prow ${st}"><span class="pmark" aria-hidden="true">${mark}</span>
-        <span class="pname">${esc(x.name)}</span><span class="pword">${word}</span>
-        ${range ? `<span class="prange">${esc(range)}</span>` : ""}</div>`;
+      const key = `${viewDate}|${g.team}|${x.id}`;
+      const mine = data.studyLog[key];            // KY가 누른 O/X
+      let st, mark, word;
+      if (x.rest) { st = "rest"; mark = "쉼"; word = "쉬는 날"; }
+      else if (mine?.result === "O" || (!mine && x.done)) { st = "ok"; mark = "✓"; word = mine ? "오늘 완료 (내가 체크)" : "오늘 완료"; }
+      else if (mine?.result === "X") { st = "part"; mark = "◐"; word = mine.upto ? `${mine.upto}까지 함` : "못 함"; }
+      else { st = "todo"; mark = ""; word = g.guessed ? "기록 없음" : "아직"; }
+      const range = [x.today && (st === "ok" ? `한 곳 ${x.today}` : `오늘 ${x.today}`), x.next && `내일 ${x.next}`].filter(Boolean).join(" · ");
+      // 버튼: 쉬는 날이 아니고, 아직 내가 안 눌렀고, 팀도 완료로 안 적었을 때
+      const canAsk = !x.rest && !mine && !x.done;
+      let act = "";
+      if (canAsk && studyInputKey === key) {
+        act = `<div class="pinput"><input id="studyUpto" placeholder="어디까지? 예) 075쪽, Day 25" maxlength="40" enterkeyhint="done">
+          <button class="btn small primary" data-act="studySave">저장</button><button class="btn small" data-act="studyCancel">취소</button></div>`;
+      } else if (canAsk) {
+        act = `<div class="pox"><button class="btn small oxbtn o" data-act="studyO">O 다 했어요</button><button class="btn small oxbtn x" data-act="studyX">X 어디까지</button></div>`;
+      } else if (mine) {
+        act = `<button class="link small pfix" data-act="studyFix">고치기</button>`;
+      }
+      return `<div class="prow ${st}" data-pkey="${esc(key)}" data-pname="${esc(x.name)}" data-prange="${esc(x.today)}"><span class="pmark" aria-hidden="true">${mark}</span>
+        <span class="pname">${esc(x.name)}</span><span class="pword">${esc(word)}</span>
+        ${range ? `<span class="prange">${esc(range)}</span>` : ""}${act}</div>`;
     }).join("");
     return `<div class="pgroup"><div class="phead"><span class="team">${esc(TEAMS[g.team].name)}</span><span class="muted small">${esc(when)}</span></div>${rows}</div>`;
   }).join("");
+  if (studyInputKey && $("studyUpto")) { $("studyUpto").value = typed; $("studyUpto").focus(); }
+}
+// O/X 저장: 날짜를 '보낼 목록'에 넣어 outbox로 보내요
+function saveStudy(row, result, upto = "") {
+  const key = row.dataset.pkey;
+  data.studyLog[key] = { result, upto: String(upto).trim().slice(0, 40), name: row.dataset.pname, range: row.dataset.prange, at: new Date().toISOString() };
+  studyInputKey = null;
+  markDirty(key.slice(0, 10));
+  render();
 }
 
 function renderReports() {
@@ -770,6 +812,16 @@ document.addEventListener("click", async (ev) => {
   }
   const act = b.dataset.act;
   const { task, it } = findItem(b);
+  const prow = b.closest("[data-pkey]");   // '오늘 공부' 칸의 한 줄
+
+  if (prow && act?.startsWith("study")) {
+    if (act === "studyO") saveStudy(prow, "O");
+    else if (act === "studyX") { studyInputKey = prow.dataset.pkey; renderProgress(); }
+    else if (act === "studySave") saveStudy(prow, "X", $("studyUpto")?.value || "");
+    else if (act === "studyCancel") { studyInputKey = null; renderProgress(); }
+    else if (act === "studyFix") { delete data.studyLog[prow.dataset.pkey]; markDirty(prow.dataset.pkey.slice(0, 10)); render(); }
+    return;
+  }
 
   if (act === "submit" && it) {
     const box = b.closest(".item");
@@ -874,6 +926,10 @@ document.addEventListener("click", async (ev) => {
 
 document.addEventListener("input", (ev) => {
   if (ev.target.id === "pasteText") updatePastePreview();
+});
+// '어디까지' 칸에서 키보드의 완료(엔터)를 누르면 저장
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && ev.target.id === "studyUpto") saveStudy(ev.target.closest("[data-pkey]"), "X", ev.target.value);
 });
 $("scrim").addEventListener("click", (ev) => { if (ev.target === $("scrim")) closeSheet(); });
 $("prevDay").onclick = () => { viewDate = shiftDate(viewDate, -1); render(); };
