@@ -74,7 +74,9 @@ function teamKey(t) {
 //                 ← 팀이 올린 '채팅에서 말한 답'. 과제가 아직 안 왔으면 여기 기다렸다가 과제가 오면 넣어요.
 //      dirty:   {날짜: true},                        ← 우편함에 아직 못 보낸 날짜
 //      daily:   {exercise: true/false, since: 날짜},  ← 매일 운동 체크 켜짐 여부, 처음 켠 날
-//      skipDays: {날짜: {exercise: true, reason}} }  ← 매니저가 알려 준 '일 있는 날'(운동 안 물음)
+//      skipDays: {날짜: {exercise: true, reason}},   ← 매니저가 알려 준 '일 있는 날'(운동 안 물음)
+//      progress: {"날짜|팀": {date, team, updatedAt, items:[{id, name, done, rest, today, next}]}} }
+//                 ← 팀이 우편함 progress/에 올린 '진척 줄'(오늘 공부를 했는지). 보여 주기만 하고 과제 수에는 안 세요.
 //    문항 하나에는 KY 답 말고도 via("app" 앱에서 답함 / "chat" 채팅 답을 받음)와 chatAt(채팅 답 시각)이 붙을 수 있어요.
 //    예전 기록에는 이 칸들이 없는데, 없으면 '앱에서 답함'으로 봐서 예전 기록은 그대로예요.
 //    우편함 설정(저장소 이름, 열쇠)은 따로 SETTINGS_KEY 칸에 둬요. 백업 파일에는 열쇠를 넣지 않아요.
@@ -94,6 +96,7 @@ function loadData() {
     teamAnswers: saved?.teamAnswers || {},   // 새 칸: 예전 기록에 없으면 빈 칸으로 시작
     daily: saved?.daily || { exercise: true, since: today() },   // 새 칸: 처음엔 운동 체크 켜짐
     skipDays: saved?.skipDays || {},          // 새 칸
+    progress: saved?.progress || {},          // 새 칸: 팀이 알려 준 진척 줄 (오늘 했는지)
     dirty: saved?.dirty || {},
     lastSync: saved?.lastSync || null,
   };
@@ -324,6 +327,52 @@ function importSkip(name, text) {
   data.skipDays[date] = { exercise: list.includes("exercise"), reason: String(o.reason || "") };
 }
 
+// ---- 진척 줄 받기 (progress/ 폴더) ----
+// 공무원학습팀이 'OO 진척(M/D): 오늘 완료 … / 내일 범위 …' 줄을 갱신할 때마다
+// 우편함 progress/날짜-팀.json 으로도 올려 줘요. 앱은 그걸 읽어 항목마다 ✓(오늘 함) / ○(아직)를 보여 줘요.
+// 예) {"date":"2026-12-23","team":"civil","items":[{"id":"a","name":"과목 A","done":true,"today":"Day 24~27","next":"Day 28~31"}]}
+// 항목 이름은 파일에 적힌 대로 보여 줘요. 그래서 공개 저장소인 앱 코드에는 과목 이름을 적지 않아요.
+// 보여 주기만 해요: 과제 수·연속 달성·outbox 결과에는 넣지 않아요. (했는지는 팀이 이미 알고 있으니까요)
+function importProgress(name, text) {
+  const o = JSON.parse(text);
+  if (!Array.isArray(o.items)) throw new Error("items 없음");
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(o.date) ? o.date : name.slice(0, 10);
+  const team = teamKey(o.team || name.slice(11).replace(/\.json$/, ""));
+  data.progress[date + "|" + team] = {
+    date, team,
+    updatedAt: o.updatedAt || null,
+    items: o.items.map((x, i) => ({
+      id: String(x.id ?? i + 1),
+      name: String(x.name || x.id || "항목").slice(0, 30),
+      done: x.done === true,            // true일 때만 ✓. 빠지거나 false면 아직 안 함
+      rest: x.rest === true,            // 그날 쉬는 날이면 true (✓도 ○도 아닌 '쉬는 날')
+      today: String(x.today || "").slice(0, 80),   // 오늘 범위 (예: "Day 24~27")
+      next: String(x.next || "").slice(0, 80),     // 내일 범위
+    })),
+  };
+}
+
+// 이 날짜에 보여 줄 진척 목록 → [{team, updatedAt, guessed, items}]
+//   그날 파일이 있으면 그대로.
+//   오늘인데 아직 파일이 없으면, 가장 최근 파일의 항목을 '아직 기록 없음'으로 보여 줘요
+//   (그 파일의 '내일 범위'가 곧 오늘 범위라서 같이 보여 줘요). 지난날은 파일이 없으면 안 보여 줘요.
+function progressOn(date) {
+  const out = [];
+  const teams = [...new Set(Object.values(data.progress).map((p) => p.team))];
+  for (const team of teams) {
+    const exact = data.progress[date + "|" + team];
+    if (exact) { out.push({ ...exact, guessed: false }); continue; }
+    if (date !== today()) continue;
+    const prev = Object.values(data.progress).filter((p) => p.team === team && p.date < date).sort((a, b) => a.date.localeCompare(b.date)).pop();
+    if (!prev || prev.date < shiftDate(date, -7)) continue;   // 일주일 넘게 소식이 없으면(쉬는 중) 안 보여 줘요
+    out.push({
+      date, team, updatedAt: null, guessed: true,
+      items: prev.items.map((x) => ({ ...x, done: false, rest: false, today: x.next, next: "" })),
+    });
+  }
+  return out;
+}
+
 // 앱 → 팀: 그날의 결과를 outbox/날짜.json 으로 만들어요 (팀 Claude가 읽는 파일)
 function outboxJson(date) {
   const summary = {};
@@ -387,6 +436,16 @@ async function sync(manual = false) {
       if (!file) continue;
       try { importSkip(f.name, file.text); }
       catch { console.warn("쉬는 날 파일 모양이 달라서 건너뜀:", f.name); }
+      data.inboxSeen[key] = f.sha;
+    }
+    // (1-3) 팀 → 앱 : 진척 줄(progress/). 오늘 공부를 했는지 ✓ 표시에 써요. 고쳐 올리면 지문(sha)이 바뀌어서 다시 받아요.
+    for (const f of await Mailbox.listProgress(cfg)) {
+      const key = "progress/" + f.name;
+      if (data.inboxSeen[key] === f.sha) continue;
+      const file = await Mailbox.readFile(cfg, key);
+      if (!file) continue;
+      try { importProgress(f.name, file.text); }
+      catch { console.warn("진척 파일 모양이 달라서 건너뜀:", f.name); }
       data.inboxSeen[key] = f.sha;
     }
     ensureDaily();
@@ -471,6 +530,7 @@ function render() {
   $("streak").innerHTML = s ? `<b>${s}</b>일 연속<br><span>자정 안에 다 함</span>` : `<span>연속 달성<br>아직 없음</span>`;
   renderSyncLine();
   renderBrief();
+  renderProgress();
   renderReports();
   renderTasks();
 }
@@ -511,6 +571,28 @@ function simpleMarkdown(text) {
     if (/^#{1,6}\s/.test(line)) return `<div class="bh">${h.replace(/^#{1,6}\s/, "")}</div>`;
     if (/^\s*[-•*]\s/.test(line)) return `<div class="bl">• ${h.replace(/^\s*[-•*]\s/, "")}</div>`;
     return line.trim() ? `<div>${h}</div>` : `<div class="gap"></div>`;
+  }).join("");
+}
+
+// 오늘 공부 진척: 팀이 알려 준 항목마다 ✓(오늘 함) / ○(아직) / 쉼 을 한 줄씩 보여 줘요.
+function renderProgress() {
+  const groups = progressOn(viewDate);
+  $("progressBox").hidden = !groups.length;
+  if (!groups.length) return;
+  $("progressTitle").textContent = viewDate === today() ? "오늘 공부" : "이날 공부";
+  const fmtTime = (s) => s && !isNaN(new Date(s)) ? new Date(s).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" }) : "";
+  $("progress").innerHTML = groups.map((g) => {
+    const when = g.guessed ? "오늘 기록 아직 없음" : (fmtTime(g.updatedAt) ? `${fmtTime(g.updatedAt)} 갱신` : "");
+    const rows = g.items.map((x) => {
+      const st = x.rest ? "rest" : x.done ? "ok" : "todo";
+      const mark = x.rest ? "쉼" : x.done ? "✓" : "";   // 아직이면 빈 동그라미
+      const word = x.rest ? "쉬는 날" : x.done ? "오늘 완료" : g.guessed ? "기록 없음" : "아직";
+      const range = [x.today && (x.done ? `한 곳 ${x.today}` : `오늘 ${x.today}`), x.next && `내일 ${x.next}`].filter(Boolean).join(" · ");
+      return `<div class="prow ${st}"><span class="pmark" aria-hidden="true">${mark}</span>
+        <span class="pname">${esc(x.name)}</span><span class="pword">${word}</span>
+        ${range ? `<span class="prange">${esc(range)}</span>` : ""}</div>`;
+    }).join("");
+    return `<div class="pgroup"><div class="phead"><span class="team">${esc(TEAMS[g.team].name)}</span><span class="muted small">${esc(when)}</span></div>${rows}</div>`;
   }).join("");
 }
 
