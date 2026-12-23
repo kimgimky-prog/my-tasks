@@ -4,7 +4,7 @@
 // ▶ 앱 파일을 고친 뒤에는 아래 VERSION 숫자를 하나 올려 주세요.
 //   그래야 폰에 보관된 옛날 파일 대신 새 파일을 받아요.
 // =====================================================================
-const VERSION = "mytasks-v11";
+const VERSION = "mytasks-v12";
 const FILES = [
   "./", "index.html", "style.css", "mailbox.js", "app.js",
   "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png", "icons/apple-touch-icon.png",
@@ -51,13 +51,19 @@ self.addEventListener("fetch", (event) => {
 self.addEventListener("push", (event) => {
   let d = {};
   try { d = event.data ? event.data.json() : {}; } catch { d = { body: event.data && event.data.text() }; }
-  event.waitUntil(self.registration.showNotification(d.title || "나의 과제", {
-    body: d.body || "새 소식이 있어요.",
-    tag: d.tag || undefined,
-    icon: "icons/icon-192.png",
-    badge: "icons/icon-192.png",
-    data: { url: d.url || "./" },
-  }));
+  event.waitUntil(Promise.all([
+    self.registration.showNotification(d.title || "나의 과제", {
+      body: d.body || "새 소식이 있어요.",
+      tag: d.tag || undefined,
+      icon: "icons/icon-192.png",
+      badge: "icons/icon-192.png",
+      data: { url: d.url || "./" },
+    }),
+    // 앱이 이미 화면에 열려 있으면 "우편함에 새 글 왔어요"라고 알려서 바로 새로 받게 해요
+    // (안 그러면 앱을 껐다 켜거나 다른 앱에 갔다 와야 새 글이 보여요)
+    self.clients.matchAll({ type: "window", includeUncontrolled: true })
+      .then((list) => list.forEach((c) => c.postMessage({ type: "mailbox-new" }))),
+  ]));
 });
 
 // 알림을 누르면 앱을 열어요 (이미 열려 있으면 그 창으로)

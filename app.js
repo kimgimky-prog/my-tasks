@@ -1048,6 +1048,11 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") { if (finalizePastDays()) render(); sync(); }
 });
 
+// 앱이 열려 있을 때 알림이 오면(서비스 워커가 알려 줌) 바로 우편함을 확인해요
+navigator.serviceWorker?.addEventListener("message", (ev) => {
+  if (ev.data?.type === "mailbox-new") sync();
+});
+
 if ("serviceWorker" in navigator && location.protocol === "https:") {
   navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(() => {});
   navigator.storage?.persist?.().catch(() => {});   // 폰이 기록을 함부로 지우지 않게 요청
