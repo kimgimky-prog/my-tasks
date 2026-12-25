@@ -681,12 +681,43 @@ function isOX(it) {
   return it.kind !== "quiz" && /[OＯ○]\s*[\/／]\s*[XＸ×]/i.test(it.q || "");
 }
 
+// ---- 보기 버튼 (숫자를 키보드로 치지 않고 눌러서 고르기) ----
+// 고른 번호는 '답 제출'을 누르기 전까지 여기(메모리)에만 둬요.
+// 그래야 새 과제를 받아 화면이 다시 그려져도 고른 게 안 사라지고, 저장된 기록도 안 바뀌어요.
+const picks = {};   // { "과제id|문항id": 번호(1부터) }
+const pickKey = (task, it) => `${task.id}|${it.id}`;
+function pickedNo(task, it) {
+  const k = pickKey(task, it);
+  if (k in picks) return picks[k];          // 방금 누른 번호 (0이면 선택 취소)
+  return choiceNo(it.my);                    // '고치기'로 들어오면 전에 낸 답이 골라져 있어요
+}
+// 보기 글 맨 앞의 "①", "1.", "(1)" 같은 번호는 떼고 글만 남겨요 (번호는 왼쪽 동그라미에 크게 따로 보여 줘요)
+const choiceText = (c) => String(c).replace(/^\s*(?:[①-⑩]|\((?:[1-9]|10)\)|(?:[1-9]|10)[.)](?!\d))\s*/, "");
+function choicesHtml(it, picking, picked) {
+  if (!picking) {
+    // 이미 푼 문항: 내가 고른 보기와 정답을 표시만 해요 (누를 수 없음)
+    const mine = choiceNo(it.my), right = choiceNo(it.answer);
+    return `<ol class="choices">${it.choices.map((c, i) => {
+      const n = i + 1;
+      const cls = [n === mine ? "mine" : "", it.done && n === right ? "right" : ""].filter(Boolean).join(" ");
+      return `<li${cls ? ` class="${cls}"` : ""}><span class="cno">${CIRCLED[i] || n}</span><span class="ctext">${esc(choiceText(c))}</span></li>`;
+    }).join("")}</ol>`;
+  }
+  return `<div class="choices pick" role="radiogroup" aria-label="보기 고르기">${it.choices.map((c, i) => {
+    const n = i + 1, on = n === picked;
+    return `<button type="button" class="choice${on ? " on" : ""}" role="radio" aria-checked="${on}" data-act="pick" data-n="${n}"><span class="cno">${CIRCLED[i] || n}</span><span class="ctext">${esc(choiceText(c))}</span></button>`;
+  }).join("")}</div>`;
+}
+
 function itemHtml(task, it) {
   const st = status(it);
   const via = it.done && it.via === "chat" ? `<span class="chip via">채팅에서 푼 답</span>` : "";
   const head = `<div class="itemhead"><span class="chip ${STATUS_CLASS[st]}">${st}</span>${via}${task.items.length > 1 ? `<span class="qno">${esc(it.id)}번</span>` : ""}</div>`;
-  const q = `<p class="q">${esc(it.q)}</p>${it.choices.length ? `<ol class="choices">${it.choices.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>` : ""}`;
   const key = `data-item="${esc(it.id)}"`;
+  // 보기가 있는 퀴즈를 아직 안 풀었으면(또는 고치는 중이면) 보기 자체를 큰 버튼으로 보여 줘요.
+  const picking = it.kind === "quiz" && it.choices.length > 0 && (!it.done || it.editing);
+  const picked = picking ? pickedNo(task, it) : null;
+  const q = `<p class="q">${esc(it.q)}</p>${it.choices.length ? choicesHtml(it, picking, picked) : ""}`;
 
   // 이미 답한 문항: 내 답 + (퀴즈면) 정답·해설
   if (it.done && !it.editing) {
@@ -706,7 +737,12 @@ function itemHtml(task, it) {
   }
 
   // 아직 안 한 문항: 입력 칸
-  const form = it.kind === "quiz"
+  const form = picking
+    // 보기 버튼으로 고른 번호는 숨은 칸에 ①②③ 모양으로 들어가요(정답 "①"과 바로 비교돼요).
+    ? `<input type="hidden" data-field="my" value="${picked ? CIRCLED[picked - 1] : ""}">
+       <label class="label">풀이 (선택)<textarea class="in" data-field="work" rows="3" placeholder="어떻게 풀었는지 적어 두면 복습할 때 좋아요">${esc(it.work)}</textarea></label>
+       <button class="btn primary" data-act="submit">답 제출</button>`
+    : it.kind === "quiz"
     ? `<label class="label">내 답 <input class="in" data-field="my" value="${esc(it.my)}" placeholder="예: ③" enterkeyhint="done"></label>
        <label class="label">풀이 (선택)<textarea class="in" data-field="work" rows="3" placeholder="어떻게 풀었는지 적어 두면 복습할 때 좋아요">${esc(it.work)}</textarea></label>
        <button class="btn primary" data-act="submit">답 제출</button>`
@@ -828,7 +864,8 @@ document.addEventListener("click", async (ev) => {
     it.my = box.querySelector('[data-field="my"]').value.trim();
     const w = box.querySelector('[data-field="work"]');
     if (w) it.work = w.value.trim();
-    if (!it.my) { toast("답을 적어 주세요."); return; }
+    if (!it.my) { toast(it.kind === "quiz" && it.choices.length ? "보기를 하나 골라 주세요." : "답을 적어 주세요."); return; }
+    delete picks[pickKey(task, it)];   // 제출했으니 임시로 고른 번호는 지워요
     it.done = true; it.editing = false;
     it.via = "app";   // 앱에서 직접 낸 답 → 이후 채팅 답 파일이 와도 덮어쓰지 않아요
     it.doneAt ||= new Date().toISOString();
@@ -836,6 +873,21 @@ document.addEventListener("click", async (ev) => {
     if (it.kind === "quiz") it.correct = judge(it);
     saveData(); markDirty(task.date); render();
     if (it.kind === "quiz" && it.correct !== null) toast(it.correct ? "맞았어요!" : "틀렸어요. 해설을 확인해 보세요.");
+  } else if (act === "pick" && it) {
+    // 보기 버튼: 누르면 그 번호가 골라지고, 다른 보기를 누르면 바뀌고, 같은 보기를 또 누르면 취소돼요.
+    const n = Number(b.dataset.n);
+    const box = b.closest(".item");
+    const now = box.querySelector(".choice.on") ? Number(box.querySelector(".choice.on").dataset.n) : 0;
+    const next = now === n ? 0 : n;
+    picks[pickKey(task, it)] = next;
+    // 화면 전체를 다시 그리지 않고 이 문항 버튼만 바꿔요 (적어 둔 풀이 글이 안 지워지게)
+    box.querySelectorAll(".choice").forEach((x) => {
+      const on = Number(x.dataset.n) === next;
+      x.classList.toggle("on", on);
+      x.setAttribute("aria-checked", String(on));
+    });
+    box.querySelector('input[data-field="my"]').value = next ? CIRCLED[next - 1] : "";
+    if (navigator.vibrate) navigator.vibrate(10);   // 눌렀다는 느낌 (지원하는 폰만)
   } else if (act === "ox" && it) {
     // O/X 버튼: 누르면 바로 완료로 기록 (outbox의 myAnswer에 "O" 또는 "X"로 가요)
     const w = b.closest(".item").querySelector('[data-field="work"]');
